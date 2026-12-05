@@ -4,8 +4,8 @@
 usage: run_emu.py [--timeout SEC] <outdir>...
 
 実機用の run_test.py と同じ判定 (judge_merge / judge_forced) を使う．
-  - イメージ: フラッシュ全体 (0 番地から 16MB) を make emu-image で作る
-    (<outdir>/atk2-sc1_emu.bin．判定の後に消す)
+  - イメージ: フラッシュ全体 (0 番地から 16MB) を esptool merge-bin で作る
+    (<outdir>/atk2-sc1_emu.bin．判定の後に消す．make は呼ばない)
   - ROM: IDF の esp-rom-elfs の rev0 ROM，eFuse: v1.3 (毎回作り直す．
     エミュレータが終了時に書き戻すため)．doc/esp32p4_notes.md 7 章
   - --console usb-jtag: 標準出力が USB-Serial/JTAG (EP1) の出力になる
@@ -32,6 +32,7 @@ ESP_EMU_ROM = os.environ.get("ESP_EMU_ROM",
                              str(HOME / ".espressif/tools/esp-rom-elfs/20241011/esp32p4_rev0_rom.elf"))
 MAKE_EFUSE = os.environ.get("ESP_EMU_MAKE_EFUSE", str(HOME / "tools/esp-emulator/tools/make-efuse.py"))
 EXIT_ON = "Kernel Exit..."
+ATK2_DIR = Path(os.environ.get("ATK2_DIR", Path(__file__).resolve().parents[4] / "atk2_sc1_shin"))
 
 
 class EmuLog:
@@ -44,10 +45,23 @@ class EmuLog:
 
 def run_one(outdir: Path, timeout: float, keep_image: bool) -> tuple[bool, str]:
     forced = run_test.is_forced(outdir)
-    r = subprocess.run(["make", "-s", "emu-image"], cwd=outdir, capture_output=True)
+    # フラッシュ全体のイメージは，gen_build.sh が作ったアプリイメージ (atk2-sc1.bin) から
+    # esptool merge-bin で作る．make emu-image は使わない (ソースが gen_build.sh の後で
+    # 変わっていると，AKTSP_CDEFS 無しで作り直してしまう．2026-12-06 に実際に起きた:
+    # ENABLE_RETURN_MAIN の無いバイナリができ，強制マージの 2 件目以降が走らなかった)
+    app = outdir / "atk2-sc1.bin"
+    if not app.exists():
+        raise RuntimeError(f"{app} not found (run gen_build.sh)")
+    boot = ATK2_DIR / "target/m5stamp_esp32p4_gcc/boot"
     image = outdir / "atk2-sc1_emu.bin"
+    image.unlink(missing_ok=True)
+    r = subprocess.run(run_test.ESPTOOL.split() + [
+        "--chip", "esp32p4", "merge-bin", "-o", str(image), "--flash-mode", "dio",
+        "--flash-freq", "80m", "--flash-size", "16MB", "--pad-to-size", "16MB",
+        "0x2000", str(boot / "bootloader.bin"), "0x8000", str(boot / "partition-table.bin"),
+        "0x10000", str(app)], capture_output=True)
     if r.returncode != 0 or not image.exists():
-        raise RuntimeError(f"make emu-image failed: {r.stderr.decode('utf-8', 'replace').strip()[-200:]}")
+        raise RuntimeError(f"merge-bin failed: {r.stdout.decode('utf-8', 'replace').strip()[-200:]}")
     efuse = outdir / "emu.efuse"
     subprocess.run(["python3", "-I", MAKE_EFUSE, "--chip", "esp32p4", "--chip-rev", "1.3",
                     "-o", str(efuse)], check=True, capture_output=True)
