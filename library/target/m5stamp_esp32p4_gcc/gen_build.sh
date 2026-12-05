@@ -37,7 +37,7 @@ yamls=()
 for y in "$@"; do yamls+=("$(cd "$(dirname "$y")" && pwd)/$(basename "$y")"); done
 
 mkdir -p "$out"; cd "$out"
-rm -f out.c out.h out.arxml atk2-sc1 atk2-sc1_flash.bin expected_count tests aktg_exclusion_list.txt
+rm -f out.c out.h out.arxml atk2-sc1 atk2-sc1_flash.bin expected_count tests built_yamls aktg_exclusion_list.txt
 
 # AKTG (SC1, シングルコア)．割込み優先度は P4 用の configure.yaml
 # (CLIC のレベルは 1〜7 なので，C1ISR を 6, 7 に下げてある)
@@ -124,5 +124,7 @@ fi
 # メモリの使用量 (リンカが MEMORY の領域を超えたら失敗する)
 sz=$("$HOME/.espressif/tools/riscv32-esp-elf/esp-14.2.0_20260121/riscv32-esp-elf/bin/riscv32-esp-elf-size" -A atk2-sc1 \
      | awk '$1==".text"||$1==".rodata"||$1==".data"{l+=$2} $1==".bss"||$1==".stack"{b+=$2} END{printf "load=%d bss=%d", l, b}')
+# このロードモジュールに入れた YAML (run_suite.sh が全件ビルドできたかを数える)
+printf '%s\n' "${yamls[@]}" > built_yamls
 echo "built: $out/atk2-sc1 ($sz, $AKTSP_CDEFS)"
 echo "expected_count: $(cat expected_count), tests: $(wc -l < tests)"

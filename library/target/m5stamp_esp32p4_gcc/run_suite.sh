@@ -104,8 +104,11 @@ build_block()
     head -n "$n" "$list" > "$list.a"; tail -n +"$((n + 1))" "$list" > "$list.b"
     echo "split: $(basename "$dir") ($(wc -l < "$list") -> $n + $(wc -l < "$list.b")) (L2MEM overflow)" >> "$log"
     rm -rf "$dir"
-    build_block "$list.a" "${dir}a" "${log%.log}a.log" && build_block "$list.b" "${dir}b" "${log%.log}b.log"
-    return $?
+    # 片方が失敗してももう片方は作る (失敗した YAML は run_one_suite が数える)
+    local st=0
+    build_block "$list.a" "${dir}a" "${log%.log}a.log" || st=1
+    build_block "$list.b" "${dir}b" "${log%.log}b.log" || st=1
+    return $st
   fi
   echo "build failed: $(basename "$dir") (see $log)"
   return 1
@@ -164,6 +167,14 @@ run_one_suite()
     done
     [ $found -eq 1 ] || echo "FAIL $D/b$n: build failed (see $D/build_$n.log)" | tee -a "$D/build_fail.log"
   done
+  # ビルドできなかった YAML (1 件でも L2MEM に入らない等) を数える．
+  # ブロック単位の成否だけでは，分割した片方の失敗が見えない
+  cat /dev/null $(for d in "${dirs[@]}"; do echo "$d/built_yamls"; done) | sort > "$D/built.list"
+  sort "$D/selected.list" | comm -23 - "$D/built.list" > "$D/not_built.list"
+  echo "built $(wc -l < "$D/built.list") / $(wc -l < "$D/selected.list") yaml" | tee "$D/build_count.log"
+  if [ -s "$D/not_built.list" ]; then
+    echo "NOT BUILT ($(wc -l < "$D/not_built.list") yaml): $(sed 's|.*/||; s|\.yaml$||' "$D/not_built.list" | tr '\n' ' ')" | tee -a "$D/build_count.log"
+  fi
   if [ ${#dirs[@]} -gt 0 ]; then
     "$RUNNER" --timeout "${RUN_TIMEOUT:-120}" "${dirs[@]}" | tee "$D/run.log" || true
   fi
