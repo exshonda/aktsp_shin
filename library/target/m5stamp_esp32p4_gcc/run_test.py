@@ -228,7 +228,9 @@ def forced_merge_plan(out_c: Path) -> list[tuple[str, int]]:
     finish: dict[str, int] = {}
     cfinish: dict[str, int] = {}
     last: dict[str, int] = {}
-    current = None
+    # テストが 1 件だけのとき，AKTG はオブジェクト名にテスト ID を付けない
+    # (TASK1 等) ので，ファイル全体をそのテストのものとして数える
+    current = order[0] if len(order) == 1 else None
     prev = ""
     for line in text.splitlines():
         conditional = prev.strip().startswith("if (state == AK_TRUE)")
