@@ -55,7 +55,10 @@ $T/run_suite.sh --emu all -- obj/p4emu
 - **C1ISR**: RISC-V 依存部は C1ISR (`C1ISRMain<名前>`) をレジスタを保存した普通の関数として呼ぶ．
   `AKTSP_C1ISR_ENTRY` は `callevel_stat` に `TSYS_ISR1` を立てて本体を呼び，戻したら元に戻す
   (V850 版の `PRE_C1ISR` / `POST_C1ISR` と同じ)．
-- **CPU 例外 / プロテクションフック**: `unimp` (不正命令)．RISC-V 依存部は次の命令から再開する．
+- **CPU 例外 / プロテクションフック**: `unimp` (不正命令．16 ビットの `c.unimp` になる)．
+  RISC-V 依存部は次の命令から再開する．`CPU_EXC_INSN32=1` でビルドすると 32 ビットの
+  不正命令 `csrrw x0, cycle, x0` (0xc0001073．cycle は読み出し専用) にする (下の
+  「CPU 例外を 32 ビット命令で起こす」)．
 - **スタックオーバフロー (スタックポインタ方式)**: C のコードの途中でスタックポインタを
   書き換えると局所変数の読み書きが壊れるので，`aktsp_call_with_sp` (アセンブリ) で
   ずらしたスタックポインタの上で関数を呼ぶ．`AKTSP_RETURN_IN_STACK_OVERFLOW_S` は
@@ -221,6 +224,36 @@ illegal_terminate_task 58 → 64，add_merge 10 → 14 (うち `c1`/`c2` 6)，ad
 | C 条件 | 703/784 (89.7%) | 413/780 (52.9%) |
 | C 関数 | 102/106 | 96/127 |
 | アセンブリ 命令 | 796/821 (97.0%) | 652/760 (85.8%) |
+
+## CPU 例外を 32 ビット命令で起こす (CPU_EXC_INSN32，フェーズ 7，2026-12-06)
+
+既定の `RAISE_CPU_EXCEPTION` は 16 ビットの `c.unimp` なので，RISC-V 依存部の「32 ビット命令の
+次から再開する」経路 (atk2 の `prc_support.S` 628) を通らない．共通の YAML は変えずに，
+ターゲット依存部の `AktspRaiseCPUException` が起こす命令だけを 32 ビットにする選択肢を足した．
+
+```sh
+CPU_EXC_INSN32=1 $T/run_suite.sh cpu_exception_merge cpu_exception_notmerge -- obj/p7insn32
+CPU_EXC_INSN32=1 $T/run_suite.sh --emu cpu_exception_merge cpu_exception_notmerge -- obj/p7insn32emu
+```
+
+- 命令は `csrrw x0, cycle, x0` (0xc0001073．読み出し専用の CSR への書き込み)．存在しない CSR
+  (`csrrw x0, 0x000, x0`) は実機では例外になるがエミュレータ (esp-emulator v1.4.0) ではならない
+  ので使わない．依存部が 2 バイトしか進めないと上位 16 ビット 0xc000 (`c.sw s0, 0(s0)`) から
+  再開するので，`s0` を作業領域に向けておき，書き換わっていたら `c.unimp` でもう一度例外を
+  起こす (フックが 2 回呼ばれてテストが FAIL する) 作り．
+- 結果: 実機・エミュレータとも cpu_exception_merge 9/9，cpu_exception_notmerge 53/53 PASS．
+  カバレッジ付きの実機では 628 が 9 回 (16 ビットの版は 0 回．例外の入口の回数は両方 9 回)．
+- 陽性対照: atk2 の写しで 628 を消すと，`CPU_EXC_INSN32=1` では cpu_exception_merge が
+  `## Unexpected check point 2.` で 0/9，既定 (16 ビット) では 9/9 PASS．
+- 命令の取り出しの例外 (`exc_fatal`) と StartOS 前の例外は，AKTSP の YAML ・ログの判定では
+  扱えないので atk2 側の試験プログラム `target/m5stamp_esp32p4_gcc/exc_test/` で通した
+  (atk2 の `doc/esp32p4_notes.md` 16 章)．
+
+フェーズ 7 では atk2 の `start.S` を直した (StartOS 前の例外の入口) ので，全テスト群を
+カバレッジ付きで流し直した (atk2 esp32p4/phase7)．281 ブロックすべて `cov ok`，合否は
+フェーズ 6 と全件同じ (11,246 PASS / 1 FAIL，差 0 件)．add_merge の IncrementCounter_N_004 系
+3 件の `c2` はフェーズ 6 と同じく条件カバレッジなしで作り直した (`COV_SPLIT=2
+COV_GCOV_FLAGS="--coverage -fprofile-info-section" gen_build.sh ...`)．
 
 ## 対象外のテスト群
 
