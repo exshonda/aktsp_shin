@@ -77,8 +77,8 @@ $T/run_suite.sh --emu all -- obj/p4emu
   .bss とスタックは 384KB (`sram_high`)．あふれるとリンカが
   `will not fit in region` / `is not within region` / `region ... overflowed` で止まる
   (リンカスクリプトの MEMORY)．syssrv の 100 件のブロックは 150〜178KB で，入らない
-  ブロックは `run_suite.sh` が半分に分けて作り直す (SuspendAllInterrupts_error1 等は
-  1 件 30KB を超え，6 段まで分かれる)．modistarc は 67 件で約 384KB あった．
+  ブロックは `run_suite.sh` が半分に分けて作り直す (SuspendAllInterrupts_error1 を含む
+  ブロックは 6 段まで分かれた)．modistarc は 67 件で約 384KB あった．
 - 強制マージ (`AKTG_EXTRA` に `-f`) では `-DENABLE_RETURN_MAIN` を足す．
 - `AKTG_CONF` で AKTG の環境設定ファイルを変えられる (additional_test の
   HardwareCounter_N_001_4_2/3 は独自の configure を持つ．`run_suite.sh` が割込み優先度だけ
@@ -127,7 +127,60 @@ AKTSP 本来の判定 (シリアルログの `All check points passed.`) に，�
 
 ## 結果 (2026-12-06)
 
-RESULTS_TABLE
+atk2_sc1_shin の esp32p4/phase4 (下記の修正をすべて入れた版) で `run_suite.sh all` を実機
+(M5Stamp P4，rev v1.3) とエミュレータで流した結果．テスト数は AKTG が展開した後の数
+(YAML 1 個が `_1`, `_2` の複数テストになることがある)．時間はビルドと実行 (書き込みを含む) の
+実時間．ブロックは 1 つのロードモジュール (L2MEM に入らなければ分割した後の数)．
+
+| テスト群 | YAML | ビルド | ブロック | テスト | PASS | FAIL | 方式 | 実機の時間 | エミュレータ |
+|---|---:|---:|---:|---:|---:|---:|---|---|---|
+| syssrv | 7,178 | 7,178 | 127 | 7,247 | 7,247 | 0 | マージ | ビルド 286s / 実行 655s | ビルド 332s / 実行 1147s |
+| modistarc | 67 | 66 | 6 | 66 | 66 | 0 | マージ | ビルド 42s / 実行 26s | ビルド 43s / 実行 54s |
+| stack_monitoring | 240 | 240 | 16 | 240 | 240 | 0 | 強制マージ | ビルド 8s / 実行 73s | ビルド 10s / 実行 144s |
+| cpu_exception_merge | 9 | 9 | 1 | 9 | 9 | 0 | マージ | ビルド 2s / 実行 4s | ビルド 1s / 実行 9s |
+| cpu_exception_notmerge | 53 | 53 | 4 | 53 | 53 | 0 | 強制マージ | ビルド 2s / 実行 18s | ビルド 3s / 実行 36s |
+| illegal_terminate_task | 3,240 | 3,240 | 58 | 3,240 | 3,240 | 0 | 強制マージ | ビルド 83s / 実行 316s | ビルド 103s / 実行 525s |
+| illegal_terminate_c2isr | 84 | 84 | 4 | 84 | 84 | 0 | 強制マージ | ビルド 3s / 実行 18s | ビルド 3s / 実行 36s |
+| add_merge | 124 | 124 | 10 | 126 | 126 | 0 | マージ | ビルド 323s / 実行 51s | ビルド 308s / 実行 90s |
+| add_notmerge | 155 | 155 | 16 | 166 | 165 | 1 | 強制マージ | ビルド 8s / 実行 72s | ビルド 9s / 実行 144s |
+| add_stack_monitoring | 8 | 8 | 1 | 8 | 8 | 0 | 強制マージ | ビルド 1s / 実行 5s | ビルド 1s / 実行 9s |
+| add_illegal_terminate_task | 2 | 2 | 2 | 2 | 2 | 0 | 強制マージ | ビルド 1s / 実行 9s | ビルド 2s / 実行 18s |
+| add_hwcounter_2 | 3 | 3 | 1 | 3 | 3 | 0 | 強制マージ | ビルド 1s / 実行 4s | ビルド 1s / 実行 9s |
+| add_hwcounter_3 | 3 | 3 | 3 | 3 | 3 | 0 | 強制マージ | ビルド 80s / 実行 16s | ビルド 79s / 実行 27s |
+| **合計** | **11,166** | **11,165** | **249** | **11,247** | **11,246** | **1** | | **35 分 7 秒** | **52 分 23 秒** |
+
+- **FAIL 1 件: additional_test の ShutdownOS_E_002_0005** (実機・エミュレータとも)．ShutdownHook の
+  中で `ShutdownOS(E_OK)` を呼び，それが戻って次のチェックポイントを通ることを期待するテスト．
+  ATK2 1.4.2 のカーネル共通部 (`kernel/osctl_manage.c` の `ShutdownOS`) は，呼べない処理単位からの
+  呼出しも `E_OS_SHUTDOWN_FATAL` としてシャットダウンを続ける (ShutdownHook は 2 度呼ばない) ので，
+  `Check point 1` の後に `Kernel Shutdown...` になる．additional_test には同名の手書きテスト
+  (`nontesry_test/syssrv_test/ShutdownOS/ShutdownOS_E_002_0005`，nios2 の gdb で判定) があり，
+  TESRY 版は AKTG の生成コードでは判定できない形になっている．**P4 移植の不具合ではない**
+  (カーネル共通部の仕様と，テストの期待の違い．OS 側は変更していない)．
+- **実行不可 1 件: ActivateTask_modistarc_0003**．1 件だけでロード領域を約 270KB (-O2．-Os でも
+  約 230KB) 使い，L2MEM のロード領域 (約 179KB) に入らない．`NOT BUILT` として数える．
+- 実機とエミュレータの結果は同じ (全テストの合否が一致)．
+
+### 見つけて直した不具合
+
+AKTSP の初回の実行 (修正前) で見つかり，atk2_sc1_shin (ブランチ esp32p4/phase4) で直したもの．
+どれも修正前の版で FAIL，修正後の版で PASS を実機で確かめた (`ATK2_DIR` に修正前の木を指定して
+同じ YAML で作り比べた)．詳細は atk2_sc1_shin の `doc/esp32p4_notes.md` 11 章．
+
+| commit | 不具合 (P4 移植) | 修正前 (実機) | 修正後 (実機) |
+|---|---|---|---|
+| f734798 | 割込みの許可・禁止で CLIC の保留 (IP) を消していた | syssrv の 2 ブロック FAIL (DisableInterruptSource_nml_1_0002，nml_2_0037 で `AktspWaitCheckPoint` のタイムアウト．ブロックの残り 146 件は未実行) | 108/108，100/100 PASS (エミュレータも同じ) |
+| b8d51b3 | スタックモニタリングが無効だと `kernel_ostk` が `--gc-sections` で消える | modistarc，cpu_exception (merge/notmerge) が pass3 の cfg_py の例外でビルドできない | ビルドでき PASS |
+| 8bf7868 | C2ISR から戻ったときに OS スタックのマジックナンバーを調べていなかった | stack_monitoring NM_4 の 14 件，illegal_terminate_c2isr の 28 件，additional stack_monitoring_005 の 2 件が FAIL (`## Unexpected check point`) | すべて PASS |
+| 4bd489e | 例外の処理中の例外で CPU がロックアップ (MEXSTATUS.EXPT_VLD) | additional EnableAllInterrupts_N_002_0018 でハング (後続 8 件未実行)，cpu_exception notmerge の 2 ブロックがハング | PASS．入口の対策だけを外すと再びハング |
+| 4bd489e | 例外の処理中からのシャットダウン後 `return_main` の `mret` で mil が戻らない (強制マージ用に本フェーズで足した `return_main` の不具合) | cpu_exception notmerge で C1ISR の例外の次のテストの割込みが入らない (8 件 FAIL) | PASS |
+| 71b5720 | 割込みマトリクスの切り離しで v1.x に無い割込み源 128〜135 の番地 (CLOCK_GATE 等) に書いていた (潜在) | テストへの影響なし．`REG_CLK_EN` が 1 → 0 | 1 のまま |
+
+テスト側 (このディレクトリ) で直したもの: additional_test が `sus_all_cnt` を直接読むための
+`aktsp_target_include.h`，分割の片方の失敗で残りを作らなかった `run_suite.sh` (modistarc が 67 件中
+2 件しか実行されないのに `1/1 passed` と出ていた)，テストが 1 件の強制マージのブロックの期待値，
+`run_emu.py` が `make emu-image` でプログラムを作り直していた (ENABLE_RETURN_MAIN の無いバイナリに
+なり，強制マージの 2 件目以降が走らなかった．判定は FAIL にしていた)．
 
 ## 対象外のテスト群
 
