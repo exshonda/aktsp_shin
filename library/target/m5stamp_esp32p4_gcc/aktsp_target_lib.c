@@ -307,11 +307,39 @@ AktspRaiseTfnStackOverflowByReturn(uint8 *stk, MemorySizeType size)
  *  CPU 例外発生 (不正命令)
  *  RISC-V 依存部は，例外を起こした命令の次 (16bit / 32bit を見分ける) から
  *  再開する
+ *
+ *  既定は 16 ビットの c.unimp．AKTSP_CPU_EXCEPTION_INSN32 を定義すると
+ *  (gen_build.sh の CPU_EXC_INSN32=1)，32 ビットの不正命令
+ *  csrrw x0, cycle, x0 (0xc0001073．-march に C が無いときの unimp) にする．
+ *  RISC-V 依存部が 32 ビット命令を 16 ビットと誤って 2 バイトだけ進めると，
+ *  上位 16 ビット 0xc000 (c.sw s0, 0(s0)) から再開する．s0 を作業領域に
+ *  向けておき，そこが書き換わっていたらもう一度 c.unimp で例外を起こす
+ *  (プロテクションフックが 2 回呼ばれ，テストが FAIL する)．
  */
+#ifdef AKTSP_CPU_EXCEPTION_INSN32
+static uint32 aktsp_cpu_exc_scratch;
+#endif /* AKTSP_CPU_EXCEPTION_INSN32 */
+
 void
 AktspRaiseCPUException(void)
 {
+#ifndef AKTSP_CPU_EXCEPTION_INSN32
 	__asm__ volatile ("unimp" ::: "memory");
+#else /* AKTSP_CPU_EXCEPTION_INSN32 */
+	__asm__ volatile (
+		"	addi	sp, sp, -16\n"
+		"	sw		s0, 0(sp)\n"
+		"	mv		s0, %0\n"
+		"	sw		zero, 0(s0)\n"
+		"	.4byte	0xc0001073\n"			/* csrrw x0, cycle, x0 */
+		"	lw		t0, 0(s0)\n"
+		"	beqz	t0, 1f\n"
+		"	.2byte	0x0000\n"				/* c.unimp */
+		"1:\n"
+		"	lw		s0, 0(sp)\n"
+		"	addi	sp, sp, 16\n"
+		:: "r" (&aktsp_cpu_exc_scratch) : "t0", "memory");
+#endif /* AKTSP_CPU_EXCEPTION_INSN32 */
 }
 
 /*

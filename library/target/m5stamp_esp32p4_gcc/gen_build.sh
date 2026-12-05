@@ -22,6 +22,8 @@
 #                アセンブリの命令一覧 atk2-sc1.lst を作る．テスト側のコードは計装しない)
 #    COV_SPLIT   1 か 2 (COVERAGE のとき): 計装するファイルを前半か後半に絞る (Makefile.cov)
 #    COV_GCOV_FLAGS  計装オプション (Makefile.cov の既定は行・分岐・条件)
+#    CPU_EXC_INSN32  1 なら CPU 例外を 32 ビットの不正命令で起こす
+#                (-DAKTSP_CPU_EXCEPTION_INSN32．aktsp_target_lib.c．既定は 16 ビットの c.unimp)
 #
 set -euo pipefail
 
@@ -65,6 +67,8 @@ if [ -n "$AKTSP_CDEFS_USER" ]; then
 else
   AKTSP_CDEFS="-DAKTSP_TASK_STACK_SIZE=2048U -DAKTSP_HOOK_STACK_SIZE=2048U"
 fi
+# CPU 例外を起こす命令を 32 ビットにする (RISC-V 依存部の 32 ビット命令の後の再開を通す)
+if [ "${CPU_EXC_INSN32:-}" = 1 ]; then AKTSP_CDEFS="$AKTSP_CDEFS -DAKTSP_CPU_EXCEPTION_INSN32"; fi
 # 強制マージ (AKTG -f): シャットダウン後に main へ戻して次のテストを StartOS する
 case " $AKTG_EXTRA " in *" -f "*) AKTSP_CDEFS="$AKTSP_CDEFS -DENABLE_RETURN_MAIN" ;; esac
 echo "$AKTSP_CDEFS" > aktsp_cdefs
