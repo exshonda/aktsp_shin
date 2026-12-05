@@ -10,7 +10,7 @@
 - aktsp と ATK2 を並べて置く (`ATK2_DIR` で変更可)
   ```
   aktsp_shin/
-  atk2_sc1_shin/     ブランチ esp32p4/phase4 以降 (ENABLE_RETURN_MAIN と下記の修正が要る)
+  atk2_sc1_shin/     ブランチ esp32p4/phase4 以降 (ENABLE_RETURN_MAIN と下記の修正が要る．カバレッジは esp32p4/phase6 以降)
   ```
 - riscv32-esp-elf GCC (`~/.espressif/tools/riscv32-esp-elf/esp-14.2.0_20260121`．
   atk2 側の `Makefile.chip` の既定)
@@ -28,6 +28,7 @@
 | `run_test.py <outdir>...` | 実機に書き込んで実行し，ログで判定 |
 | `run_emu.py <outdir>...` | esp-emulator で実行し，同じ判定 |
 | `run_suite.sh [--emu] <suite>... [-- <workdir> [<block>]]` | テスト群を一括で生成・ビルド・実行 (`all` で全群) |
+| `compare_results.py <workdirA> <workdirB> [<suite>...]` | 2 つの実行のテストごとの合否を比べる (計装の有無で合否が変わらないことの確認) |
 
 ```sh
 T=library/target/m5stamp_esp32p4_gcc
@@ -181,6 +182,45 @@ AKTSP の初回の実行 (修正前) で見つかり，atk2_sc1_shin (ブラン�
 2 件しか実行されないのに `1/1 passed` と出ていた)，テストが 1 件の強制マージのブロックの期待値，
 `run_emu.py` が `make emu-image` でプログラムを作り直していた (ENABLE_RETURN_MAIN の無いバイナリに
 なり，強制マージの 2 件目以降が走らなかった．判定は FAIL にしていた)．
+
+## カバレッジ (フェーズ 6，2026-12-06)
+
+atk2_sc1_shin の gcov (C) とトレースエンコーダ (アセンブリ) のカバレッジを，全テスト群で取る．
+仕組みと検証は atk2_sc1_shin の `arch/riscv_gcc/esp32p4/coverage/README.md` 8 章と
+`doc/esp32p4_notes.md` 15 章．atk2_sc1_shin は esp32p4/phase6 以降が要る．
+
+```sh
+# 台ごとに OpenOCD を起動しておく (atk2 側 README 3.1 節．tcl ポートを台ごとに変える)
+COVERAGE=1 COV_OPENOCD=127.0.0.1:6666 $T/run_suite.sh syssrv -- obj/p6cov
+# 2 台で分担するとき: ビルドだけ先に (SKIP_RUN=1)，実行は台ごとに群を分ける (SKIP_BUILD=1)
+COVERAGE=1 SKIP_RUN=1 $T/run_suite.sh all -- obj/p6cov
+P4_SERIAL=30:ED:A0:EA:95:48 COVERAGE=1 SKIP_BUILD=1 COV_OPENOCD=127.0.0.1:6766 $T/run_suite.sh illegal_terminate_task -- obj/p6cov
+# 合否が計装なしと同じか
+$T/compare_results.py obj/p4final obj/p6cov
+```
+
+- `gen_build.sh` (`COVERAGE=1`): 生成した Makefile の末尾で atk2 側の `Makefile.cov` を
+  include する．`COV_SPLIT=1|2` で計装する翻訳単位を前半・後半に絞る．`COV_GCOV_FLAGS` で
+  計装のオプションを変えられる (既定は条件カバレッジ付き)．
+- `run_test.py --coverage HOST:PORT`: 書き込みの後，OpenOCD でトレースを開始してから実行し，
+  判定の後に gcov のカウンタとトレースを `<block>/cov/` に読み出す．`run.log` の最後の行に
+  `[cov ok: trace N bytes, ...]` を出す (読み出しの失敗は `cov NG`)．
+- `run_suite.sh`: 計装でロード領域に入らないブロックはフェーズ 4 と同じく半分に分ける．
+  YAML 1 個でも入らないときは `<block>c1` / `<block>c2` の 2 ビルド (`COV_SPLIT`) にして
+  同じテストを 2 回流す．
+
+結果 (実機 2 台): 281 ブロックすべて `cov ok`．合否はフェーズ 4 (計装なし) と全件一致
+(11,246 PASS / 1 FAIL，差 0 件)．フェーズ 4 より増えたブロック: syssrv 127 → 146，
+illegal_terminate_task 58 → 64，add_merge 10 → 14 (うち `c1`/`c2` 6)，add_hwcounter_3 3 → 6
+(すべて `c1`/`c2`)．ActivateTask_modistarc_0003 はフェーズ 4 と同じく実行していない．
+
+| | AKTSP 全体 | sample1 だけ |
+|---|---:|---:|
+| C 行 | 1,575/1,631 (96.6%) | 1,183/1,727 (68.5%) |
+| C 分岐 | 720/777 (92.7%) | 415/789 (52.6%) |
+| C 条件 | 703/784 (89.7%) | 413/780 (52.9%) |
+| C 関数 | 102/106 | 96/127 |
+| アセンブリ 命令 | 796/821 (97.0%) | 652/760 (85.8%) |
 
 ## 対象外のテスト群
 

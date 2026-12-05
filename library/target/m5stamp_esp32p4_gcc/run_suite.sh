@@ -23,6 +23,13 @@
 #  BUILD_PARALLEL ブロックの並列ビルド数 (既定: 4)
 #  EXCLUDE        この拡張正規表現に一致する "type: ..." を含む YAML を除く
 #  RUN_TIMEOUT    1 ブロックの実行のタイムアウト秒 (既定: 120)
+#  COVERAGE       空でなければカバレッジ計測用にビルドする (gen_build.sh)
+#  COV_OPENOCD    実行時にカバレッジを取る: OpenOCD の Tcl ポート (HOST:PORT．P4_SERIAL と
+#                 同じボードにつないだもの)．run_test.py --coverage に渡す
+#  SKIP_BUILD     空でなければビルドしない (前回のビルドのブロックを実行する)
+#  SKIP_RUN       空でなければ実行しない (ビルドだけ)
+#  (カバレッジ計測用のビルドで 1 件でも L2MEM に入らないテストは，計装するファイルを
+#   半分ずつにした 2 つのビルド <block>c1 / <block>c2 で測る (COV_SPLIT))
 #
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -30,7 +37,12 @@ AKTSP=$(cd "$HERE/../../.." && pwd)
 GREP=/usr/bin/grep
 
 RUNNER=$HERE/run_test.py
+RUNNER_ARGS=()
 if [ "${1:-}" = "--emu" ]; then RUNNER=$HERE/run_emu.py; shift; fi
+if [ -n "${COV_OPENOCD:-}" ]; then
+  [ "$RUNNER" = "$HERE/run_test.py" ] || { echo "COV_OPENOCD: only for the board (not --emu)"; exit 1; }
+  RUNNER_ARGS=(--coverage "$COV_OPENOCD")
+fi
 suites=()
 while [ $# -gt 0 ] && [ "$1" != "--" ]; do suites+=("$1"); shift; done
 [ "${1:-}" = "--" ] && shift
@@ -98,7 +110,9 @@ build_block()
   if MAKE_JOBS=4 AKTG_CONF="$CONF" AKTG_EXTRA="$EXTRA" "$HERE/gen_build.sh" "$dir" $(cat "$list") > "$log" 2>&1; then
     return 0
   fi
-  if $GREP -q -E "will not fit in region|region .* overflowed|is not within region" "$dir/make.log" 2>/dev/null \
+  # (カバレッジ計測用のビルドでは，.bss の後に取るトレースの書き込み先が 64KB に
+  #  満たないときもリンカが止まる．同じく分ける)
+  if $GREP -q -E "will not fit in region|region .* overflowed|is not within region|trace buffer is smaller than 64KB" "$dir/make.log" 2>/dev/null \
      && [ "$(wc -l < "$list")" -gt 1 ]; then
     local n=$(( ($(wc -l < "$list") + 1) / 2 ))
     head -n "$n" "$list" > "$list.a"; tail -n +"$((n + 1))" "$list" > "$list.b"
@@ -108,6 +122,17 @@ build_block()
     local st=0
     build_block "$list.a" "${dir}a" "${log%.log}a.log" || st=1
     build_block "$list.b" "${dir}b" "${log%.log}b.log" || st=1
+    return $st
+  fi
+  # カバレッジ計測用: 1 件でも入らないときは，計装するファイルを前半と後半に分けた
+  # 2 つのビルド (b012c1, b012c2) にする (同じテストを 2 回実行し，結果を足す)
+  if [ -n "${COVERAGE:-}" ] && [ -z "${COV_SPLIT:-}" ] && [ "$(wc -l < "$list")" -eq 1 ] \
+     && $GREP -q -E "will not fit in region|region .* overflowed|is not within region|trace buffer is smaller than 64KB" "$dir/make.log" 2>/dev/null; then
+    echo "split instrumentation: $(basename "$dir") -> c1 + c2 (L2MEM overflow with 1 test)" >> "$log"
+    rm -rf "$dir"
+    local st=0
+    COV_SPLIT=1 build_block "$list" "${dir}c1" "${log%.log}c1.log" || st=1
+    COV_SPLIT=2 build_block "$list" "${dir}c2" "${log%.log}c2.log" || st=1
     return $st
   fi
   echo "build failed: $(basename "$dir") (see $log)"
@@ -124,6 +149,7 @@ run_one_suite()
   mkdir -p "$D"; D=$(cd "$D" && pwd)
   echo "=== $s (${SRC[*]}) AKTG_EXTRA='$EXTRA'"
   local t0=$(date +%s)
+  if [ -z "${SKIP_BUILD:-}" ]; then
 
   # 1. .cmy を展開
   rm -rf "$D/tesry"
@@ -154,6 +180,9 @@ run_one_suite()
   esac
   ls "$D"/block.[0-9][0-9][0-9] | CONF="$CONF" EXTRA="$EXTRA" xargs -P "${BUILD_PARALLEL:-4}" -I{} bash -c \
     'b={}; n=${b##*.}; build_block "$b" "$0/b$n" "$0/build_$n.log" || true' "$D"
+  else
+    [ -f "$D/selected.list" ] || { echo "SKIP_BUILD: $D has not been built"; exit 1; }
+  fi
   local t1=$(date +%s)
 
   # 4. 実行 (ビルドに失敗したブロックは FAIL として数える)
@@ -162,24 +191,27 @@ run_one_suite()
   for b in "$D"/block.[0-9][0-9][0-9]; do
     n=${b##*.}
     found=0
-    for d in "$D"/b"$n" "$D"/b"$n"[ab]*; do
+    for d in "$D"/b"$n" "$D"/b"$n"[abc]*; do
       if [ -f "$d/atk2-sc1_flash.bin" ]; then dirs+=("$d"); found=1; fi
     done
     [ $found -eq 1 ] || echo "FAIL $D/b$n: build failed (see $D/build_$n.log)" | tee -a "$D/build_fail.log"
   done
   # ビルドできなかった YAML (1 件でも L2MEM に入らない等) を数える．
   # ブロック単位の成否だけでは，分割した片方の失敗が見えない
-  cat /dev/null $(for d in "${dirs[@]}"; do echo "$d/built_yamls"; done) | sort > "$D/built.list"
+  # (計装を 2 つに分けたテストは 2 つのブロックに入るので重複を除く)
+  cat /dev/null $(for d in "${dirs[@]}"; do echo "$d/built_yamls"; done) | sort -u > "$D/built.list"
   sort "$D/selected.list" | comm -23 - "$D/built.list" > "$D/not_built.list"
   echo "built $(wc -l < "$D/built.list") / $(wc -l < "$D/selected.list") yaml" | tee "$D/build_count.log"
   if [ -s "$D/not_built.list" ]; then
     echo "NOT BUILT ($(wc -l < "$D/not_built.list") yaml): $(sed 's|.*/||; s|\.yaml$||' "$D/not_built.list" | tr '\n' ' ')" | tee -a "$D/build_count.log"
   fi
-  if [ ${#dirs[@]} -gt 0 ]; then
-    "$RUNNER" --timeout "${RUN_TIMEOUT:-120}" "${dirs[@]}" | tee "$D/run.log" || true
+  if [ -n "${SKIP_RUN:-}" ]; then
+    echo "SKIP_RUN: $s built (${#dirs[@]} blocks)"
+  elif [ ${#dirs[@]} -gt 0 ]; then
+    "$RUNNER" "${RUNNER_ARGS[@]}" --timeout "${RUN_TIMEOUT:-120}" "${dirs[@]}" | tee "$D/run.log" || true
   fi
   local t2=$(date +%s)
-  echo "time: build $((t1 - t0))s, run $((t2 - t1))s" | tee "$D/time.log"
+  echo "time: build $((t1 - t0))s, run $((t2 - t1))s${SKIP_BUILD:+ (SKIP_BUILD)}${SKIP_RUN:+ (SKIP_RUN)}" | tee -a "$D/time.log"
 }
 
 for s in "${suites[@]}"; do

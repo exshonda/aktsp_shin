@@ -16,6 +16,12 @@
 #    AKTG_EXTRA  AKTG への追加オプション (-f を含むと強制マージ: -DENABLE_RETURN_MAIN を足す)
 #    AKTSP_CDEFS コンパイラへの追加定義 (既定: スタックサイズを自動で決める．下記)
 #    AKTG_CONF   AKTG の環境設定ファイル (既定: このディレクトリの configure.yaml)
+#    COVERAGE    空でなければカバレッジ計測用にビルドする (ATK2 の
+#                arch/riscv_gcc/esp32p4/coverage/Makefile.cov を Makefile の末尾で読む．
+#                カーネル側の C を gcov で計装し，トレースの書き込み先と
+#                アセンブリの命令一覧 atk2-sc1.lst を作る．テスト側のコードは計装しない)
+#    COV_SPLIT   1 か 2 (COVERAGE のとき): 計装するファイルを前半か後半に絞る (Makefile.cov)
+#    COV_GCOV_FLAGS  計装オプション (Makefile.cov の既定は行・分岐・条件)
 #
 set -euo pipefail
 
@@ -100,6 +106,13 @@ if [ "$nchk" -ne 4 ]; then
   echo "Makefile generation: CFG_CHECK_ERR is used $nchk times, expected 4 (pass1/2/3, offset)"; exit 1
 fi
 
+# カバレッジ計測用 (置換の行数の検査の後で足す)
+COV_MK=$ATK2_DIR/arch/riscv_gcc/esp32p4/coverage/Makefile.cov
+if [ -n "${COVERAGE:-}" ]; then
+  [ -f "$COV_MK" ] || { echo "COVERAGE: $COV_MK not found (ATK2_DIR older than esp32p4/phase6?)"; exit 1; }
+  echo 'include $(SRCDIR)/arch/riscv_gcc/esp32p4/coverage/Makefile.cov' >> Makefile
+fi
+
 # AKTSP_CDEFS の変更は依存関係に現れないので，常に全体を作り直す
 make clean > /dev/null 2>&1 || true
 if ! make -j"${MAKE_JOBS:-8}" AKTSP_CDEFS="$AKTSP_CDEFS" > make.log 2>&1; then
@@ -110,6 +123,12 @@ fi
 [ -f atk2-sc1 ] && [ -f atk2-sc1_flash.bin ] || { echo "atk2-sc1 / atk2-sc1_flash.bin not built"; exit 1; }
 # 生成物が今回のビルドのものであること (make clean で消えているはず)
 [ atk2-sc1_flash.bin -nt out.c ] || { echo "atk2-sc1_flash.bin is older than out.c"; exit 1; }
+if [ -n "${COVERAGE:-}" ]; then
+  # 計装されたこと: 命令一覧と .gcno があり，ELF に gcov_info の表がある
+  ngcno=$(find objs -name '*.gcno' -newer out.c | wc -l)
+  [ -s atk2-sc1.lst ] && [ "$ngcno" -gt 0 ] \
+    || { echo "COVERAGE: atk2-sc1.lst or objs/*.gcno missing ($ngcno gcno)"; exit 1; }
+fi
 
 # 最終チェックポイント = out.c 中の最大のチェックポイント番号
 max=$(iconv -f EUC-JP -t UTF-8 out.c | $GREP -o -E 'Aktsp(CheckPoint|CheckFinish)\([0-9]+\)' | $GREP -o -E '[0-9]+' | sort -n | tail -1 || true)
@@ -123,8 +142,9 @@ fi
 
 # メモリの使用量 (リンカが MEMORY の領域を超えたら失敗する)
 sz=$("$HOME/.espressif/tools/riscv32-esp-elf/esp-14.2.0_20260121/riscv32-esp-elf/bin/riscv32-esp-elf-size" -A atk2-sc1 \
-     | awk '$1==".text"||$1==".rodata"||$1==".data"{l+=$2} $1==".bss"||$1==".stack"{b+=$2} END{printf "load=%d bss=%d", l, b}')
+     | awk '$1==".text"||$1==".rodata"||$1==".data"||$1==".gcov_info"{l+=$2} $1==".bss"||$1==".stack"{b+=$2} $1==".trace_buf"{t=$2}
+            END{printf "load=%d bss=%d", l, b; if (t) printf " trace_buf=%d", t}')
 # このロードモジュールに入れた YAML (run_suite.sh が全件ビルドできたかを数える)
 printf '%s\n' "${yamls[@]}" > built_yamls
-echo "built: $out/atk2-sc1 ($sz, $AKTSP_CDEFS)"
+echo "built: $out/atk2-sc1 ($sz, $AKTSP_CDEFS${COVERAGE:+, coverage${COV_SPLIT:+ split $COV_SPLIT/2}})"
 echo "expected_count: $(cat expected_count), tests: $(wc -l < tests)"

@@ -19,6 +19,15 @@ usage: run_test.py [--serial MAC] [--timeout SEC] [--no-flash] <outdir>...
   - 強制マージ: テストごとに "All check points passed." があり，最後の
     チェックポイント番号が out.c から求めた期待値 (forced_merge_plan) と一致
 ログが途中で切れた (タイムアウト) ときは FAIL．生のログは <outdir>/run.log に残す．
+
+--coverage HOST:PORT (カバレッジ計測．gen_build.sh を COVERAGE=1 で作ったもの):
+  書込みの後，OpenOCD (Tcl ポート HOST:PORT．--serial と同じボードにつないでおく)
+  でリセットして _start で止め，トレースを開始してからシリアルを開いて再開する
+  (atk2_sc1_shin の utils/esp32p4/cov_session.py)．判定の後で止めて，トレースの
+  残りと gcov のカウンタを <outdir>/cov/ に読み出し，再開する．<outdir>/cov/ は
+  atk2_sc1_shin の utils/coverage/cov_report.py の入力になる．
+  OpenOCD のリセットでは USB は再接続されないので，ROM のバナーは
+  シリアルを開く前に出て，ログには入らない．
 """
 
 from __future__ import annotations
@@ -28,6 +37,7 @@ import errno
 import os
 import re
 import select
+import shutil
 import subprocess
 import sys
 import termios
@@ -40,6 +50,8 @@ ESPTOOL = os.environ.get(
     "ESPTOOL",
     os.path.expanduser("~/.espressif/python_env/idf6.1_py3.12_env/bin/python") + " -m esptool")
 FLASH_OFFSET = "0x2000"
+HERE = Path(__file__).resolve().parent
+ATK2_DIR = Path(os.environ.get("ATK2_DIR", HERE / "../../../../atk2_sc1_shin")).resolve()
 
 # リセットを示す行 (ROM のバナー，ブートローダのログ)
 RESET_RE = re.compile(r"ESP-ROM:|^rst:0x|^I \(\d+\) boot")
@@ -306,7 +318,81 @@ def is_forced(outdir: Path) -> bool:
     return "ENUM_AKTG_FORCE_MERGE_bootcnt" in (outdir / "out.c").read_bytes().decode("euc_jp", "replace")
 
 
-def run_one(outdir: Path, dev: str, timeout: float, do_flash: bool) -> tuple[bool, str]:
+def cov_module():
+    sys.path.insert(0, str(ATK2_DIR / "utils" / "esp32p4"))
+    import cov_session   # noqa: E402  (atk2_sc1_shin 側の道具)
+    import trace_ocd     # noqa: E402
+    return cov_session, trace_ocd
+
+
+def wait_device(dev: str, timeout: float) -> None:
+    """書込み後のリセットで USB が再接続されるのを待つ (開けるようになるまで)．"""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if os.path.exists(dev):
+            try:
+                fd = os.open(dev, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+                os.close(fd)
+                return
+            except OSError:
+                pass
+        time.sleep(0.1)
+    raise RuntimeError(f"{dev} did not come back within {timeout}s")
+
+
+def cov_start(outdir: Path, dev: str, mac: str, openocd: str):
+    """OpenOCD でリセットして _start で止め，トレースを開始し，シリアルを開いてから
+    再開する．(セッション, Reader, やり直した回数) を返す．
+    トレースのエンコーダが詰まっていたら (書き込みが進まない) チップ全体を
+    リセットして 1 回だけやり直す (atk2_sc1_shin doc/esp32p4_notes.md 14.4 節)．"""
+    cs, to = cov_module()
+    cov = outdir / "cov"
+    for attempt in range(2):
+        if cov.exists():
+            shutil.rmtree(cov)
+        sess = cs.CovSession(openocd, str(outdir / "atk2-sc1"), str(cov), mac)
+        # 書込み後のリセットの直後は OpenOCD がつなぎ直している最中のことがある
+        for i in range(10):
+            try:
+                sess.prepare()
+                break
+            except (cs.CovError, SystemExit, OSError) as e:
+                if i == 9:
+                    raise RuntimeError(f"coverage: prepare failed: {e}")
+                time.sleep(1.0)
+        reader = None
+        try:
+            sess.arm()
+            # 再開する前にシリアルを開く (以後の出力を取りこぼさない)
+            reader = Reader(dev)
+            t0 = time.monotonic()
+            while not reader._open():
+                if time.monotonic() - t0 > 20:
+                    raise RuntimeError(f"cannot open {dev}")
+                time.sleep(0.05)
+            sess.go()
+            return sess, reader, attempt
+        except SystemExit as e:
+            sess.abort()
+            if reader is not None:
+                reader.close()
+            raise RuntimeError(f"coverage: {e}")
+        except cs.CovError as e:
+            sess.abort()
+            if reader is not None:
+                reader.close()
+            if attempt == 0 and "chip-reset" in str(e):
+                print(f"  coverage: {e} -> chip reset and retry", flush=True)
+                to.chip_reset(sess.ocd)
+                time.sleep(3.0)
+                wait_device(dev, 20.0)
+                continue
+            raise RuntimeError(f"coverage: {e}")
+    raise RuntimeError("coverage: trace encoder stuck after chip reset")
+
+
+def run_one(outdir: Path, dev: str, timeout: float, do_flash: bool,
+            mac: str = "", openocd: str | None = None) -> tuple[bool, str]:
     forced = is_forced(outdir)
     if forced:
         nboot = len(forced_merge_plan(outdir / "out.c")) + 1
@@ -317,11 +403,21 @@ def run_one(outdir: Path, dev: str, timeout: float, do_flash: bool) -> tuple[boo
     t0 = time.monotonic()
     if do_flash:
         flash(dev, outdir / "atk2-sc1_flash.bin", outdir / "flash.log")
-    reader = Reader(dev)
+    sess = None
+    cov_note = ""
+    if openocd:
+        wait_device(dev, 20.0)
+        sess, reader, retried = cov_start(outdir, dev, mac, openocd)
+        if retried:
+            sess.run["chip_reset_retry"] = retried
+    else:
+        reader = Reader(dev)
     try:
         finished = read_until(reader, done, timeout, linger=1.0)
     finally:
         reader.close()
+        if sess is not None:
+            sess.abort()
     elapsed = time.monotonic() - t0
     with open(outdir / "run.log", "w") as f:
         for t, e in reader.events:
@@ -329,7 +425,19 @@ def run_one(outdir: Path, dev: str, timeout: float, do_flash: bool) -> tuple[boo
         for t, l in reader.lines:
             f.write(f"[{t:8.3f}] {l}\n")
     ok, detail = (judge_forced if forced else judge_merge)(outdir, reader, finished)
-    return ok, f"{detail} ({elapsed:.1f}s)"
+    if sess is not None:
+        # 止めて，トレースの残りと gcov のカウンタを読む (判定の後．テストは終わっている)
+        try:
+            cov_ok = sess.finish()
+        except (SystemExit, Exception) as e:   # noqa: BLE001  計測の失敗は判定と別に報告する
+            cov_ok = False
+            sess.run["error"] = repr(e)
+        tm = sess.run.get("trace_meta", {})
+        sess.write_run(block=str(outdir), verdict="PASS" if ok else "FAIL",
+                       detail=detail.splitlines()[0], serial_lines=len(reader.lines))
+        cov_note = (f" [cov {'ok' if cov_ok else 'NG'}: trace {tm.get('bytes')} bytes, "
+                    f"max/poll {tm.get('max_delta')}, gcov rc {sess.run.get('gcov_from_mem', {}).get('rc')}]")
+    return ok, f"{detail} ({elapsed:.1f}s){cov_note}"
 
 
 class LogView:
@@ -401,6 +509,8 @@ def main() -> int:
     ap.add_argument("--serial", default=DEFAULT_MAC, help="MAC address in /dev/serial/by-id")
     ap.add_argument("--timeout", type=float, default=60.0)
     ap.add_argument("--no-flash", action="store_true", help="do not write (positive control)")
+    ap.add_argument("--coverage", metavar="HOST:PORT",
+                    help="OpenOCD Tcl port of the same board: collect gcov counters and trace into <outdir>/cov")
     ap.add_argument("outdirs", nargs="+", type=Path)
     args = ap.parse_args()
     dev = by_id(args.serial)
@@ -410,7 +520,7 @@ def main() -> int:
     npass = 0
     for d in args.outdirs:
         try:
-            ok, detail = run_one(d, dev, args.timeout, not args.no_flash)
+            ok, detail = run_one(d, dev, args.timeout, not args.no_flash, args.serial, args.coverage)
         except (RuntimeError, OSError, ValueError) as e:
             ok, detail = False, f"ERROR {type(e).__name__}: {e}"
         npass += ok
